@@ -859,7 +859,9 @@
         /* PANTALLA ESCÁNER IA                                                        */
         /* -------------------------------------------------------------------------- */
         function ScannerScreen({ onBack, onAddFood, profile, foods, apiKey, saveApiKey, isOnline }) {
+            const [mode, setMode] = useState('photo'); // 'photo' | 'text'
             const [image, setImage] = useState(null);
+            const [textDescription, setTextDescription] = useState('');
             const [loading, setLoading] = useState(false);
             const [error, setError] = useState('');
             const [analyzedData, setAnalyzedData] = useState(null);
@@ -961,6 +963,55 @@
                 return finalModelObj.name;
             };
 
+            // Llama a Gemini con las `parts` dadas (texto y/o imagen) y devuelve el JSON ya parseado
+            // que describe el alimento. Compartido entre el análisis por foto y por descripción de texto.
+            const callGeminiForFood = async (parts) => {
+                const trimmedKey = apiKey.trim();
+                const finalModelName = await resolveModel(trimmedKey);
+                const payload = { contents: [{ role: "user", parts }] };
+                const generateUrl = `https://generativelanguage.googleapis.com/v1beta/${finalModelName}:generateContent?key=${trimmedKey}`;
+
+                const data = await fetchWithRetry(generateUrl, {
+                    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload)
+                });
+
+                if (!data.candidates || data.candidates.length === 0) throw new Error("La IA no devolvió resultados (Posible bloqueo por contenido).");
+                const candidate = data.candidates[0];
+                if (candidate.finishReason !== 'STOP' && candidate.finishReason !== undefined) throw new Error(`La IA detuvo el análisis. Motivo: ${candidate.finishReason}`);
+                if (!candidate.content || !candidate.content.parts || candidate.content.parts.length === 0) throw new Error("La IA devolvió una respuesta vacía.");
+
+                let rawText = candidate.content.parts[0].text;
+                let cleanText = rawText.replace(/```json/gi, '').replace(/```/g, '').trim();
+                try {
+                    return JSON.parse(cleanText);
+                } catch {
+                    // A veces la IA añade texto alrededor del JSON pese a las instrucciones;
+                    // intentamos rescatar solo el bloque { ... } antes de rendirnos.
+                    const match = cleanText.match(/\{[\s\S]*\}/);
+                    if (!match) throw new Error("La IA no devolvió un formato reconocible. Prueba de nuevo.");
+                    return JSON.parse(match[0]);
+                }
+            };
+
+            const normalizeFoodData = (parsed) => {
+                const toFiniteNumber = (value) => (Number.isFinite(Number(value)) ? Number(value) : 0);
+                return {
+                    foodName: (parsed.foodName && String(parsed.foodName).trim()) || 'Alimento sin identificar',
+                    caloriesPer100g: toFiniteNumber(parsed.caloriesPer100g),
+                    proteinPer100g: toFiniteNumber(parsed.proteinPer100g),
+                    carbsPer100g: toFiniteNumber(parsed.carbsPer100g),
+                    fatPer100g: toFiniteNumber(parsed.fatPer100g),
+                    estimatedGrams: parsed.estimatedGrams != null ? toFiniteNumber(parsed.estimatedGrams) : null,
+                };
+            };
+
+            const describeGeminiError = (err) => {
+                if (err.status === 403 || (err.message && err.message.includes("API_KEY_INVALID"))) {
+                    return "API Key inválida o caducada. Por favor, revísala en Ajustes.";
+                }
+                return `Error: ${err.message}`;
+            };
+
             const analyzeImage = async () => {
                 if (!image) return;
                 if (!isOnline) {
@@ -970,61 +1021,51 @@
                 setLoading(true);
                 setError('');
                 try {
-                    const trimmedKey = apiKey.trim();
                     const base64Data = image.split(',')[1];
-                    const finalModelName = await resolveModel(trimmedKey);
-
                     const promptText = `Analiza esta imagen de un alimento o etiqueta nutricional.
                     Devuelve SOLO un objeto JSON válido con los valores normalizados por 100 gramos.
                     El JSON debe tener EXACTAMENTE esta estructura:
                     { "foodName": "Nombre del alimento", "caloriesPer100g": 0, "proteinPer100g": 0, "carbsPer100g": 0, "fatPer100g": 0 }
                     No incluyas explicaciones ni etiquetas markdown, solo el JSON puro.`;
 
-                    const payload = {
-                        contents: [{ role: "user", parts: [ { text: promptText }, { inlineData: { mimeType: "image/jpeg", data: base64Data } } ] }]
-                    };
-
-                    const generateUrl = `https://generativelanguage.googleapis.com/v1beta/${finalModelName}:generateContent?key=${trimmedKey}`;
-
-                    const data = await fetchWithRetry(generateUrl, {
-                        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload)
-                    });
-
-                    if (!data.candidates || data.candidates.length === 0) throw new Error("La IA no devolvió resultados (Posible bloqueo por contenido).");
-                    const candidate = data.candidates[0];
-                    if (candidate.finishReason !== 'STOP' && candidate.finishReason !== undefined) throw new Error(`La IA detuvo el análisis. Motivo: ${candidate.finishReason}`);
-                    if (!candidate.content || !candidate.content.parts || candidate.content.parts.length === 0) throw new Error("La IA devolvió una respuesta vacía.");
-
-                    let rawText = candidate.content.parts[0].text;
-                    let cleanText = rawText.replace(/```json/gi, '').replace(/```/g, '').trim();
-                    let parsed;
-                    try {
-                        parsed = JSON.parse(cleanText);
-                    } catch {
-                        // A veces la IA añade texto alrededor del JSON pese a las instrucciones;
-                        // intentamos rescatar solo el bloque { ... } antes de rendirnos.
-                        const match = cleanText.match(/\{[\s\S]*\}/);
-                        if (!match) throw new Error("La IA no devolvió un formato reconocible. Prueba con otra foto.");
-                        parsed = JSON.parse(match[0]);
-                    }
-
-                    const toFiniteNumber = (value) => (Number.isFinite(Number(value)) ? Number(value) : 0);
-                    const normalized = {
-                        foodName: (parsed.foodName && String(parsed.foodName).trim()) || 'Alimento sin identificar',
-                        caloriesPer100g: toFiniteNumber(parsed.caloriesPer100g),
-                        proteinPer100g: toFiniteNumber(parsed.proteinPer100g),
-                        carbsPer100g: toFiniteNumber(parsed.carbsPer100g),
-                        fatPer100g: toFiniteNumber(parsed.fatPer100g),
-                    };
-
+                    const parsed = await callGeminiForFood([
+                        { text: promptText },
+                        { inlineData: { mimeType: "image/jpeg", data: base64Data } },
+                    ]);
+                    const normalized = normalizeFoodData(parsed);
                     setAnalyzedData(normalized);
                     suggestSmartPortion(normalized);
                 } catch (err) {
-                    if (err.status === 403 || (err.message && err.message.includes("API_KEY_INVALID"))) {
-                        setError("API Key inválida o caducada. Por favor, revísala en Ajustes.");
-                    } else {
-                        setError(`Error: ${err.message}`);
-                    }
+                    setError(describeGeminiError(err));
+                } finally {
+                    setLoading(false);
+                }
+            };
+
+            const analyzeText = async () => {
+                const description = textDescription.trim();
+                if (!description) return;
+                if (!isOnline) {
+                    setError('Estás sin conexión a internet. El escáner IA necesita conexión para funcionar.');
+                    return;
+                }
+                setLoading(true);
+                setError('');
+                try {
+                    const promptText = `El usuario describe por escrito lo que ha comido: "${description}".
+                    Estima sus valores nutricionales normalizados por 100 gramos, y también la cantidad total
+                    en gramos que corresponde a la ración descrita (si la descripción menciona una cantidad,
+                    úsala; si no, estima una ración habitual).
+                    Devuelve SOLO un objeto JSON válido con EXACTAMENTE esta estructura:
+                    { "foodName": "Nombre del alimento", "caloriesPer100g": 0, "proteinPer100g": 0, "carbsPer100g": 0, "fatPer100g": 0, "estimatedGrams": 0 }
+                    No incluyas explicaciones ni etiquetas markdown, solo el JSON puro.`;
+
+                    const parsed = await callGeminiForFood([{ text: promptText }]);
+                    const normalized = normalizeFoodData(parsed);
+                    setAnalyzedData(normalized);
+                    setGrams(normalized.estimatedGrams > 0 ? Math.round(normalized.estimatedGrams) : 100);
+                } catch (err) {
+                    setError(describeGeminiError(err));
                 } finally {
                     setLoading(false);
                 }
@@ -1067,6 +1108,21 @@
             const calcCals = analyzedData ? (analyzedData.caloriesPer100g * (grams/100)) : 0;
             const calcProt = analyzedData ? (analyzedData.proteinPer100g * (grams/100)) : 0;
 
+            const resetEntry = () => {
+                setImage(null);
+                setTextDescription('');
+                setAnalyzedData(null);
+                setError('');
+            };
+
+            const switchMode = (nextMode) => {
+                if (nextMode === mode) return;
+                setMode(nextMode);
+                resetEntry();
+            };
+
+            const hasSubmittedEntry = mode === 'photo' ? !!image : (loading || !!analyzedData || !!error);
+
             return (
                 <div className="max-w-md mx-auto min-h-screen flex flex-col font-light animate-fade-in pb-10">
                     <div className="pt-12 pb-4 px-6 flex items-center justify-between sticky top-0 z-20 bg-black/80 backdrop-blur-xl border-b border-white/5">
@@ -1084,50 +1140,102 @@
                     )}
 
                     <div className="px-6 mt-6 flex-1 flex flex-col">
-                        {!image ? (
-                            <div className="flex-1 flex flex-col items-center justify-center pb-20">
-                                <label className={`w-full aspect-[4/5] glass-card rounded-[32px] flex flex-col items-center justify-center text-zinc-400 cursor-pointer transition-all hover:bg-white/10 active:scale-[0.98] border-dashed border-2 border-white/10 group ${isBulk ? 'hover:border-indigo-500/50' : 'hover:border-teal-500/50'}`}>
-                                    <div className={`w-20 h-20 bg-white/5 rounded-full flex items-center justify-center mb-6 transition-colors ${isBulk ? 'group-hover:bg-indigo-500/10' : 'group-hover:bg-teal-500/10'}`}>
-                                        <Icon name="camera" size={36} strokeWidth={1.5} className={`text-zinc-500 transition-colors ${isBulk ? 'group-hover:text-indigo-400' : 'group-hover:text-teal-400'}`} />
+                        {!hasSubmittedEntry ? (
+                            <div className="flex-1 flex flex-col pb-20">
+                                <div className="flex gap-2 bg-white/5 p-1 rounded-2xl border border-white/5 mb-6 shrink-0">
+                                    <button type="button" onClick={() => switchMode('photo')} className={`flex-1 py-2.5 text-[11px] font-bold uppercase tracking-wider rounded-xl transition-all duration-300 flex items-center justify-center gap-1.5 ${mode === 'photo' ? 'bg-white text-black shadow-lg scale-[1.01]' : 'text-zinc-500 hover:text-white'}`}>
+                                        <Icon name="camera" size={14} /> Foto
+                                    </button>
+                                    <button type="button" onClick={() => switchMode('text')} className={`flex-1 py-2.5 text-[11px] font-bold uppercase tracking-wider rounded-xl transition-all duration-300 flex items-center justify-center gap-1.5 ${mode === 'text' ? 'bg-white text-black shadow-lg scale-[1.01]' : 'text-zinc-500 hover:text-white'}`}>
+                                        <Icon name="pencil-line" size={14} /> Describir
+                                    </button>
+                                </div>
+
+                                {mode === 'photo' ? (
+                                    <div className="flex-1 flex flex-col items-center justify-center">
+                                        <label className={`w-full aspect-[4/5] glass-card rounded-[32px] flex flex-col items-center justify-center text-zinc-400 cursor-pointer transition-all hover:bg-white/10 active:scale-[0.98] border-dashed border-2 border-white/10 group ${isBulk ? 'hover:border-indigo-500/50' : 'hover:border-teal-500/50'}`}>
+                                            <div className={`w-20 h-20 bg-white/5 rounded-full flex items-center justify-center mb-6 transition-colors ${isBulk ? 'group-hover:bg-indigo-500/10' : 'group-hover:bg-teal-500/10'}`}>
+                                                <Icon name="camera" size={36} strokeWidth={1.5} className={`text-zinc-500 transition-colors ${isBulk ? 'group-hover:text-indigo-400' : 'group-hover:text-teal-400'}`} />
+                                            </div>
+                                            <p className="font-medium text-lg text-white mb-2">Escanear Alimento</p>
+                                            <p className="text-sm text-zinc-500">Toca para abrir la cámara</p>
+                                            <input type="file" accept="image/*" capture="environment" className="hidden" onChange={handleCapture} />
+                                        </label>
                                     </div>
-                                    <p className="font-medium text-lg text-white mb-2">Escanear Alimento</p>
-                                    <p className="text-sm text-zinc-500">Toca para abrir la cámara</p>
-                                    <input type="file" accept="image/*" capture="environment" className="hidden" onChange={handleCapture} />
-                                </label>
+                                ) : (
+                                    <div className="flex-1 flex flex-col gap-4">
+                                        <label htmlFor="food-description" className="text-xs text-zinc-400 leading-relaxed">
+                                            Describe lo que has comido. Cuanto más detalle (cantidad, ingredientes), más precisa será la estimación.
+                                        </label>
+                                        <textarea
+                                            id="food-description"
+                                            value={textDescription}
+                                            onChange={(e) => setTextDescription(e.target.value)}
+                                            placeholder="Ej. 200g de pechuga de pollo a la plancha con una taza de arroz integral"
+                                            rows={6}
+                                            className="w-full premium-input bg-transparent rounded-2xl p-4 text-sm text-white outline-none resize-none"
+                                        />
+                                        <button
+                                            onClick={analyzeText}
+                                            disabled={!isOnline || !textDescription.trim()}
+                                            className={`bg-gradient-to-r ${themeBtn} text-black font-semibold px-8 py-4 rounded-full flex items-center justify-center active:scale-[0.96] transition-all text-[15px] tracking-wide disabled:grayscale disabled:opacity-60`}
+                                        >
+                                            <Icon name="sparkles" size={18} className="mr-2" /> ANALIZAR DESCRIPCIÓN
+                                        </button>
+                                    </div>
+                                )}
                             </div>
                         ) : (
                             <div className="flex flex-col gap-6">
-                                <div className="relative rounded-[32px] overflow-hidden bg-black h-72 border border-white/10 shadow-2xl">
-                                    <img src={image} alt="Vista previa del alimento capturado" className={`w-full h-full object-cover transition-opacity duration-500 ${loading ? 'opacity-40 blur-sm' : 'opacity-80'}`} />
-                                    {loading && <div className="animate-laser" style={isBulk ? {background: '#818cf8', boxShadow: '0 0 15px 2px #818cf8'} : {}}></div>}
-                                    {!analyzedData && !loading && (
-                                        <div className="absolute top-4 right-4 z-10">
-                                            <button onClick={() => setImage(null)} aria-label="Descartar foto" className="bg-black/60 backdrop-blur-md w-10 h-10 flex items-center justify-center rounded-full text-zinc-300 hover:text-white border border-white/10">
-                                                <Icon name="trash-2" size={18} />
+                                {mode === 'photo' ? (
+                                    <div className="relative rounded-[32px] overflow-hidden bg-black h-72 border border-white/10 shadow-2xl">
+                                        <img src={image} alt="Vista previa del alimento capturado" className={`w-full h-full object-cover transition-opacity duration-500 ${loading ? 'opacity-40 blur-sm' : 'opacity-80'}`} />
+                                        {loading && <div className="animate-laser" style={isBulk ? {background: '#818cf8', boxShadow: '0 0 15px 2px #818cf8'} : {}}></div>}
+                                        {!analyzedData && !loading && (
+                                            <div className="absolute top-4 right-4 z-10">
+                                                <button onClick={resetEntry} aria-label="Descartar foto" className="bg-black/60 backdrop-blur-md w-10 h-10 flex items-center justify-center rounded-full text-zinc-300 hover:text-white border border-white/10">
+                                                    <Icon name="trash-2" size={18} />
+                                                </button>
+                                            </div>
+                                        )}
+                                        {!analyzedData && !loading && (
+                                            <div className="absolute inset-0 flex items-center justify-center bg-gradient-to-t from-black/80 via-transparent to-transparent">
+                                                <button onClick={analyzeImage} disabled={!isOnline} className={`bg-gradient-to-r ${themeBtn} text-black font-semibold px-8 py-4 rounded-full flex items-center active:scale-[0.96] transition-all text-[15px] tracking-wide absolute bottom-6 disabled:grayscale`}>
+                                                    <Icon name="sparkles" size={18} className="mr-2" /> INICIAR ANÁLISIS
+                                                </button>
+                                            </div>
+                                        )}
+                                        {loading && (
+                                            <div className="absolute inset-0 flex flex-col items-center justify-center">
+                                                <Icon name="loader-2" size={40} className={`animate-spin mb-4 ${themeText}`} />
+                                                <p className="text-xs font-bold text-white tracking-[0.2em] uppercase">Procesando...</p>
+                                            </div>
+                                        )}
+                                    </div>
+                                ) : (
+                                    <div className="glass-card rounded-[28px] p-5 relative">
+                                        <p className="text-[10px] uppercase tracking-widest text-zinc-500 font-bold mb-2">Tu descripción</p>
+                                        <p className="text-sm text-zinc-200 leading-relaxed pr-8">{textDescription}</p>
+                                        {!analyzedData && !loading && (
+                                            <button onClick={resetEntry} aria-label="Escribir de nuevo" className="absolute top-4 right-4 bg-white/5 w-9 h-9 flex items-center justify-center rounded-full text-zinc-400 hover:text-white border border-white/10">
+                                                <Icon name="pencil" size={16} />
                                             </button>
-                                        </div>
-                                    )}
-                                    {!analyzedData && !loading && (
-                                        <div className="absolute inset-0 flex items-center justify-center bg-gradient-to-t from-black/80 via-transparent to-transparent">
-                                            <button onClick={analyzeImage} disabled={!isOnline} className={`bg-gradient-to-r ${themeBtn} text-black font-semibold px-8 py-4 rounded-full flex items-center active:scale-[0.96] transition-all text-[15px] tracking-wide absolute bottom-6 disabled:grayscale`}>
-                                                <Icon name="sparkles" size={18} className="mr-2" /> INICIAR ANÁLISIS
-                                            </button>
-                                        </div>
-                                    )}
-                                    {loading && (
-                                        <div className="absolute inset-0 flex flex-col items-center justify-center">
-                                            <Icon name="loader-2" size={40} className={`animate-spin mb-4 ${themeText}`} />
-                                            <p className="text-xs font-bold text-white tracking-[0.2em] uppercase">Procesando...</p>
-                                        </div>
-                                    )}
-                                </div>
+                                        )}
+                                        {loading && (
+                                            <div className="mt-4 flex items-center gap-3 border-t border-white/5 pt-4">
+                                                <Icon name="loader-2" size={20} className={`animate-spin ${themeText}`} />
+                                                <p className="text-xs font-bold text-white tracking-[0.2em] uppercase">Procesando...</p>
+                                            </div>
+                                        )}
+                                    </div>
+                                )}
 
                                 {error && (
                                     <div className="text-red-400 text-sm text-left p-5 border border-red-500/20 bg-red-500/10 rounded-2xl flex items-start gap-3 animate-fade-in">
                                         <Icon name="alert-circle" size={20} className="shrink-0 mt-0.5" />
                                         <div className="flex flex-col gap-2">
                                             <span className="leading-relaxed">{error}</span>
-                                            <button onClick={() => setImage(null)} className="text-xs font-medium uppercase tracking-wider text-red-300 hover:text-white mt-1 w-fit">Intentar de nuevo</button>
+                                            <button onClick={resetEntry} className="text-xs font-medium uppercase tracking-wider text-red-300 hover:text-white mt-1 w-fit">Intentar de nuevo</button>
                                         </div>
                                     </div>
                                 )}
